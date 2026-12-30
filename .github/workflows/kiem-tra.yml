@@ -1,0 +1,25 @@
+name: Kiểm tra trên Windows
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cài uv và Tesseract tiếng Việt
+        shell: pwsh
+        run: |
+          irm https://astral.sh/uv/install.ps1 | iex
+          "$HOME\.local\bin" >> $env:GITHUB_PATH
+          choco install tesseract --no-progress -y
+          $t = 'C:\Program Files\Tesseract-OCR'
+          $t >> $env:GITHUB_PATH
+          iwr https://github.com/tesseract-ocr/tessdata_fast/raw/main/vie.traineddata -OutFile "$t\tessdata\vie.traineddata"
+      - name: Cài đặt như trong README
+        run: uv sync --locked --python 3.13
+      - name: Bộ thử nhanh
+        run: .venv\Scripts\python.exe -m unittest discover tests
+      - name: Đọc thử trang mẫu
+        run: .venv\Scripts\python.exe tests\thu_doc.py

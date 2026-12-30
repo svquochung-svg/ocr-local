@@ -152,7 +152,7 @@ def upright(p: Path, folder: Path, pages: list[int] | None = None):
     return out, [_rotate(b, a) for b, a in zip(pngs, angles)]
 
 
-# ---------- 3. Đối chiếu Vision với Tesseract ----------
+# ---------- 3. Đối chiếu engine chính (Vision hoặc VietOCR) với Tesseract ----------
 
 def _tokens(s: str) -> list[str]:
     s = unicodedata.normalize("NFC", s)
@@ -199,7 +199,7 @@ def _kind(a: str, b: str) -> str:
 
 
 def compare_page(cells, size, png: bytes, page_no: int, md: str):
-    """cells: [(text, l, t, r, b)] Vision đã đọc, tọa độ theo size (rộng, cao).
+    """cells: [(text, l, t, r, b)] engine chính đã đọc, tọa độ theo size (rộng, cao).
     Trả về (danh sách chỗ lệch, số từ khớp, số từ Tesseract đọc chắc)."""
     from PIL import Image
     im = Image.open(io.BytesIO(png))
@@ -248,7 +248,7 @@ def compare_page(cells, size, png: bytes, page_no: int, md: str):
                         _reread(im, (l / kx, t / ky, r_ / kx, b_ / ky)))]
                 if again == [_key(x) for x in a]:
                     sure[i] = set(range(len(a)))
-                    continue                            # đọc lại thì khớp với Vision
+                    continue                            # đọc lại thì khớp với engine chính
             sure.setdefault(i, set()).update(range(i1, i2))
             add(kind, ours, theirs, text)
     for w, y in orphans:
@@ -384,8 +384,18 @@ def lab_issues(tables, page_nos):
 
 # ---------- 5. File .kiem-tra.md ----------
 
-LOGIC, UNCONFIRMED = "logic", "chưa xác nhận"
+LOGIC, UNCONFIRMED, SYMBOL = "logic", "chưa xác nhận", "ký hiệu"
 ORDER = ["số liệu", "bỏ sót", "dấu", "chữ"]
+
+
+def symbol_issues(doubts, pages, page_nos):
+    """doubts: [(dòng đã ghi, dòng RapidOCR đọc)] có ký hiệu ≥ ≤ > < ± ° µ chưa chắc."""
+    out = []
+    for ours, other in doubts:
+        page = next((n for n, (cells, _) in zip(page_nos, pages)
+                     if any(c[0] == ours for c in cells)), page_nos[0])
+        out.append({"page": page, "kind": SYMBOL, "ours": ours, "other": other, "line": ours})
+    return out
 
 
 def report(name: str, issues, rate) -> str:
@@ -408,6 +418,12 @@ def report(name: str, issues, rate) -> str:
                 "| Trang | Xét nghiệm | File .md ghi | Vấn đề |", "|---|---|---|---|"]
         out += [f"| {x['page']} | {esc(x['line'][:80])} | {esc(x['ours'])} | {x['other']} |"
                 for x in logic] + [""]
+    signs = [x for x in issues if x["kind"] == SYMBOL]
+    if signs:
+        out += ["## Dòng có ký hiệu (≥ ≤ > < ± ° µ) chưa chắc", "",
+                "| Trang | File .md ghi | RapidOCR đọc |", "|---|---|---|"]
+        out += [f"| {x['page']} | {esc(x['ours'][:160])} | {esc(x['other'][:160])} |"
+                for x in signs] + [""]
     alone = [x for x in issues if x["kind"] == UNCONFIRMED]
     if alone:
         out += ["## Số, mã, email chỉ một engine đọc được", "",

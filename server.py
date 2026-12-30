@@ -15,7 +15,8 @@ from mcp.server.fastmcp import FastMCP
 mcp = FastMCP("local-ocr")
 
 IMG_EXT = {".png", ".jpg", ".jpeg", ".tiff", ".tif", ".bmp", ".webp"}
-ENGINES = ("auto", "markitdown", "vision", "docling", "tesseract", "pymupdf")
+ENGINES = ("auto", "markitdown", "vision", "vietocr", "docling", "tesseract",
+           "pymupdf")
 REPEAT_MIN = 10  # dòng văn bản lặp từ ngần này lần trở lên coi là tiêu đề/chân trang
 
 
@@ -24,6 +25,11 @@ def _check(path: str) -> Path:
     if not p.is_file():
         raise ValueError(f"Không tìm thấy file: {p}")
     return p
+
+
+def _tmp():
+    # Windows không cho xóa file còn đang mở: khi đó để hệ thống dọn sau, đừng báo lỗi
+    return tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
 
 
 def _quiet():
@@ -78,6 +84,10 @@ def _ocr_options(engine: str, full_page: bool = True):
         # Ghim RapidOCR: nếu để tự chọn, Docling sẽ chuyển sang ocrmac khi có gói này.
         # Bộ ký tự của RapidOCR thiếu nhiều chữ Việt có dấu, không dùng cho tiếng Việt.
         return RapidOcrOptions()
+    if engine == "vietocr":
+        import viet
+        viet.register()
+        return viet.VietOcrOptions(mode=OcrMode.FULL_PAGE if full_page else OcrMode.DEFAULT)
     # Phải nêu rõ tiếng Việt: để trống thì Vision không ưu tiên vi-VT.
     return OcrMacOptions(lang=["iso:vi", "iso:en"],
                          mode=OcrMode.FULL_PAGE if full_page else OcrMode.DEFAULT)
@@ -87,8 +97,15 @@ def _has_vision() -> bool:
     return sys.platform == "darwin" and importlib.util.find_spec("ocrmac") is not None
 
 
+def _has_vietocr() -> bool:
+    return importlib.util.find_spec("vietocr") is not None
+
+
 def _scan_engine() -> str:
-    return "vision" if _has_vision() else "docling"
+    """Apple Vision chỉ có trên Mac; máy khác dùng VietOCR."""
+    if _has_vision():
+        return "vision"
+    return "vietocr" if _has_vietocr() else "docling"
 
 
 def _scan(p: Path, engine: str, pages: list[int] | None = None, check: bool = False,
@@ -98,22 +115,27 @@ def _scan(p: Path, engine: str, pages: list[int] | None = None, check: bool = Fa
     conv = conv or _converter(_ocr_options(engine))
     if p.suffix.lower() not in IMG_EXT | {".pdf"}:     # docx, html...: không phải bản scan
         return html.unescape(conv.convert(str(p)).document.export_to_markdown()), [], {}
-    with tempfile.TemporaryDirectory() as tmp:
+    with _tmp() as tmp:
         src, pngs = scan.upright(p, Path(tmp), pages)
+        if engine == "vietocr":
+            import viet
+            viet.doubts.clear()
         res = conv.convert(str(src))
         md = html.unescape(res.document.export_to_markdown())     # &gt; -> >
         if not check:
             return md, [], {}
         nos = [n + 1 for n in pages] if pages is not None else list(range(1, len(pngs) + 1))
         logic = scan.lab_issues(res.document.tables, nos)
-        if not (engine == "vision" and scan.has_tesseract()):
-            return md, logic, {}
         read = []
         for pg in res.pages:
             boxes = [(c.text, c.rect.to_bounding_box())
                      for c in (pg.parsed_page.textline_cells if pg.parsed_page else [])]
             read.append(([(t, b.l, b.t, b.r, b.b) for t, b in boxes],
                          (pg.size.width, pg.size.height)))
+        if engine == "vietocr":
+            logic += scan.symbol_issues(viet.doubts, read, nos)
+        if not (engine in ("vision", "vietocr") and scan.has_tesseract()):
+            return md, logic, {}
         issues, rate = scan.compare(read, pngs, nos, md)
         return md, logic + issues, rate
 
@@ -147,7 +169,7 @@ def _tesseract(p: Path) -> str:
 
 def _pymupdf(p: Path) -> str:
     import pymupdf4llm
-    # use_ocr=False: trang scan do vision/docling xử lý (ở chế độ auto)
+    # use_ocr=False: trang scan do vision/vietocr xử lý (ở chế độ auto)
     return _clean_pymupdf(pymupdf4llm.to_markdown(str(p), use_ocr=False))
 
 
@@ -161,7 +183,8 @@ _RUN = {
 def _pick_engine(p: Path) -> str:
     ext = p.suffix.lower()
     if ext in IMG_EXT:
-        return "vision" if _has_vision() else "tesseract"
+        engine = _scan_engine()
+        return "tesseract" if engine == "docling" else engine
     if ext == ".pdf":
         kinds = set(scan.scan_pages(p))
         if kinds == {True, False}:
@@ -178,7 +201,7 @@ def _convert(p: Path, engine: str, check: bool = False):
             if p.suffix.lower() == ".pdf":
                 return _pdf_auto(p, check)
             engine = _pick_engine(p)
-        if engine in ("vision", "docling"):
+        if engine in ("vision", "vietocr", "docling"):
             return _scan(p, engine, check=check)
         return _RUN[engine](p), [], {}
 
@@ -186,8 +209,9 @@ def _convert(p: Path, engine: str, check: bool = False):
 @mcp.tool()
 def convert_to_markdown(path: str, engine: str = "auto") -> str:
     """Chuyển file (pdf, docx, pptx, xlsx, html, ảnh...) sang Markdown.
-    engine: auto | markitdown | vision | docling | tesseract | pymupdf.
-    auto: ảnh và PDF scan -> vision (Apple Vision, đọc được tiếng Việt);
+    engine: auto | markitdown | vision | vietocr | docling | tesseract | pymupdf.
+    auto: ảnh và PDF scan -> vision trên Mac (Apple Vision), vietocr trên Windows,
+    cả hai đọc được tiếng Việt;
     PDF có text -> pymupdf (nhanh, đã làm sạch); còn lại -> markitdown.
     PDF lẫn hai loại được chọn theo từng trang. Trang xoay sai được tự xoay lại."""
     return _convert(_check(path), engine)[0]
@@ -197,7 +221,7 @@ def convert_to_markdown(path: str, engine: str = "auto") -> str:
 def convert_to_json(path: str) -> str:
     """Chuyển file sang JSON có cấu trúc (heading, đoạn, bảng) bằng Docling."""
     p = _check(path)
-    with _quiet(), tempfile.TemporaryDirectory() as tmp:
+    with _quiet(), _tmp() as tmp:
         # Trang PDF đã có chữ thì giữ nguyên chữ gốc, chỉ OCR phần ảnh
         full = p.suffix.lower() in IMG_EXT
         if p.suffix.lower() == ".pdf":

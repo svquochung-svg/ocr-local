@@ -135,6 +135,7 @@ File kết quả được giữ nguyên, không tự sửa theo cảnh báo.
 
 - Hai bộ đọc vẫn có thể cùng sai, nên không có cảnh báo không có nghĩa là đúng. Mọi con số, liều thuốc và ngưỡng lấy từ bản scan hoặc ảnh phải đối chiếu lại với bản gốc trước khi dùng.
 - VietOCR đôi khi nhầm dấu gần giống nhau (`chẩn` thành `chần`) và nhầm `1` với `l` (`HbA1c` thành `HbAlc`).
+- VietOCR chậm hơn Apple Vision nhiều: khoảng 11 giây mỗi trang so với 1 giây, đo trên Mac chip Apple. Máy Windows có thể chậm hơn nữa, nên tách tài liệu dài thành từng phần.
 - Không có Tesseract thì vẫn đọc được, nhưng không tự xoay trang và không đối chiếu.
 - Lần đầu đọc một bản scan sẽ lâu, vì phải tải mô hình.
 

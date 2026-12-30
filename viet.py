@@ -32,6 +32,7 @@ VOCAB = (
     "jJkKlLmMnNoOòÒỏỎõÕóÓọỌôÔồỒổỔỗỖốỐộỘơƠờỜởỞỡỠớỚợỢpPqQrRsStTuUùÙủỦũŨúÚụỤưƯừỪửỬữỮứỨựỰ"
     "vVwWxXyYỳỲỷỶỹỸýÝỵỴzZ0123456789!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~ ")
 
+
 def _weights() -> Path:
     """File trọng số, tải một lần rồi giữ lại (đặt VIETOCR_WEIGHTS để dùng file có sẵn)."""
     if own := os.environ.get("VIETOCR_WEIGHTS"):

@@ -1,6 +1,6 @@
 [project]
 name = "ocr-mcp"
-version = "0.1.0"
+version = "0.2.0"
 description = "Chuyển PDF, Word, Excel, PowerPoint, HTML và ảnh sang Markdown ngay trên máy, dùng làm MCP server cho Claude"
 readme = "README.md"
 requires-python = ">=3.13"
@@ -8,9 +8,11 @@ dependencies = [
     "docling>=2.157.0",
     "markitdown[all]>=0.1.10",
     "mcp[cli]<2",
+    "ocrmac>=1.0.1; sys_platform == 'darwin'",
     "pillow>=13.0.0",
     "pymupdf4llm>=2.2",
     "pytesseract>=0.3.13",
+    "vietocr",
 ]
 
 [project.scripts]
@@ -19,3 +21,19 @@ ocr-mcp = "ocr_mcp:main"
 [build-system]
 requires = ["uv_build>=0.13.13,<0.14.0"]
 build-backend = "uv_build"
+
+[tool.uv]
+# VietOCR chỉ cần các gói này khi huấn luyện, không cần khi đọc chữ
+override-dependencies = [
+    "albumentations; sys_platform == 'never'",
+    "lmdb; sys_platform == 'never'",
+    "scikit-image; sys_platform == 'never'",
+]
+
+[tool.uv.extra-build-variables]
+# setup.py của VietOCR đọc README tiếng Việt mà không ghi bảng mã: hỏng trên Windows
+vietocr = { PYTHONUTF8 = "1" }
+
+[tool.uv.sources]
+# Bản trên GitHub: bản trên PyPI ghim pillow 10.2, không cài được với Python 3.13
+vietocr = { url = "https://github.com/pbcquoc/vietocr/archive/ebd1a86d1d26ca65306e97b72779563e76e00dd8.zip" }

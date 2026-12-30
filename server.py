@@ -1,17 +1,21 @@
 import contextlib
 import html
+import importlib.util
 import json
 import re
 import sys
+import tempfile
 from collections import Counter
+from itertools import groupby
 from pathlib import Path
 
+import scan
 from mcp.server.fastmcp import FastMCP
 
 mcp = FastMCP("local-ocr")
 
 IMG_EXT = {".png", ".jpg", ".jpeg", ".tiff", ".tif", ".bmp", ".webp"}
-ENGINES = ("auto", "markitdown", "docling", "tesseract", "pymupdf")
+ENGINES = ("auto", "markitdown", "vision", "docling", "tesseract", "pymupdf")
 REPEAT_MIN = 10  # dòng văn bản lặp từ ngần này lần trở lên coi là tiêu đề/chân trang
 
 
@@ -25,15 +29,6 @@ def _check(path: str) -> Path:
 def _quiet():
     # stdout là kênh giao thức của MCP: mọi thứ thư viện in ra phải chuyển sang stderr
     return contextlib.redirect_stdout(sys.stderr)
-
-
-def _pdf_has_text(p: Path) -> bool:
-    """True nếu PDF có text chọn được (không phải bản scan)."""
-    import pymupdf
-    with pymupdf.open(str(p)) as doc:
-        pages = len(doc)
-        chars = sum(len(page.get_text().strip()) for page in doc)
-    return pages > 0 and chars / pages >= 100
 
 
 def _clean_pymupdf(md: str) -> str:
@@ -63,10 +58,85 @@ def _markitdown(p: Path) -> str:
     return MarkItDown().convert(str(p)).text_content
 
 
-def _docling(p: Path) -> str:
-    from docling.document_converter import DocumentConverter
-    md = DocumentConverter().convert(str(p)).document.export_to_markdown()
-    return html.unescape(md)                        # &gt; -> >
+def _converter(ocr_options):
+    """Docling dựng bố cục (heading, bảng); ocr_options quyết định ai đọc chữ."""
+    from docling.datamodel.base_models import InputFormat
+    from docling.datamodel.pipeline_options import PdfPipelineOptions
+    from docling.document_converter import (
+        DocumentConverter, ImageFormatOption, PdfFormatOption)
+    opts = PdfPipelineOptions(do_ocr=True, ocr_options=ocr_options,
+                              generate_parsed_pages=True)   # giữ chữ + tọa độ để đối chiếu
+    return DocumentConverter(format_options={
+        InputFormat.PDF: PdfFormatOption(pipeline_options=opts),
+        InputFormat.IMAGE: ImageFormatOption(pipeline_options=opts),
+    })
+
+
+def _ocr_options(engine: str, full_page: bool = True):
+    from docling.datamodel.pipeline_options import OcrMacOptions, OcrMode, RapidOcrOptions
+    if engine == "docling":
+        # Ghim RapidOCR: nếu để tự chọn, Docling sẽ chuyển sang ocrmac khi có gói này.
+        # Bộ ký tự của RapidOCR thiếu nhiều chữ Việt có dấu, không dùng cho tiếng Việt.
+        return RapidOcrOptions()
+    # Phải nêu rõ tiếng Việt: để trống thì Vision không ưu tiên vi-VT.
+    return OcrMacOptions(lang=["iso:vi", "iso:en"],
+                         mode=OcrMode.FULL_PAGE if full_page else OcrMode.DEFAULT)
+
+
+def _has_vision() -> bool:
+    return sys.platform == "darwin" and importlib.util.find_spec("ocrmac") is not None
+
+
+def _scan_engine() -> str:
+    return "vision" if _has_vision() else "docling"
+
+
+def _scan(p: Path, engine: str, pages: list[int] | None = None, check: bool = False,
+          conv=None):
+    """OCR ảnh/PDF scan: xoay đúng hướng, Docling dựng bố cục, engine đọc chữ.
+    Trả về (markdown, chỗ lệch, tỷ lệ khớp từng trang)."""
+    conv = conv or _converter(_ocr_options(engine))
+    if p.suffix.lower() not in IMG_EXT | {".pdf"}:     # docx, html...: không phải bản scan
+        return html.unescape(conv.convert(str(p)).document.export_to_markdown()), [], {}
+    with tempfile.TemporaryDirectory() as tmp:
+        src, pngs = scan.upright(p, Path(tmp), pages)
+        res = conv.convert(str(src))
+        md = html.unescape(res.document.export_to_markdown())     # &gt; -> >
+        if not check:
+            return md, [], {}
+        nos = [n + 1 for n in pages] if pages is not None else list(range(1, len(pngs) + 1))
+        logic = scan.lab_issues(res.document.tables, nos)
+        if not (engine == "vision" and scan.has_tesseract()):
+            return md, logic, {}
+        read = []
+        for pg in res.pages:
+            boxes = [(c.text, c.rect.to_bounding_box())
+                     for c in (pg.parsed_page.textline_cells if pg.parsed_page else [])]
+            read.append(([(t, b.l, b.t, b.r, b.b) for t, b in boxes],
+                         (pg.size.width, pg.size.height)))
+        issues, rate = scan.compare(read, pngs, nos, md)
+        return md, logic + issues, rate
+
+
+def _pdf_auto(p: Path, check: bool = False):
+    """PDF: trang có chữ -> PyMuPDF4LLM, trang scan -> OCR, ghép đúng thứ tự."""
+    import pymupdf4llm
+    parts, issues, rate, conv = [], [], {}, None
+    for is_scan, run in groupby(enumerate(scan.scan_pages(p)), key=lambda x: x[1]):
+        pages = [i for i, _ in run]
+        if is_scan:
+            conv = conv or _converter(_ocr_options(_scan_engine()))   # nạp model một lần
+            md, iss, rt = _scan(p, _scan_engine(), pages, check, conv)
+            issues += iss
+            rate |= rt
+        else:
+            md = pymupdf4llm.to_markdown(str(p), pages=pages, use_ocr=False)
+        parts.append((is_scan, md))
+    # Làm sạch gộp các phần có chữ, để vẫn nhận ra tiêu đề/chân trang lặp lại
+    sep = "\n\n\0\n\n"
+    text = iter(_clean_pymupdf(sep.join(m for s, m in parts if not s)).split("\0"))
+    md = "\n\n".join((m if s else next(text)).strip("\n") for s, m in parts)
+    return md + "\n", issues, rate
 
 
 def _tesseract(p: Path) -> str:
@@ -77,13 +147,12 @@ def _tesseract(p: Path) -> str:
 
 def _pymupdf(p: Path) -> str:
     import pymupdf4llm
-    # use_ocr=False: PDF scan sẽ do Docling xử lý (ở chế độ auto)
+    # use_ocr=False: trang scan do vision/docling xử lý (ở chế độ auto)
     return _clean_pymupdf(pymupdf4llm.to_markdown(str(p), use_ocr=False))
 
 
 _RUN = {
     "markitdown": _markitdown,
-    "docling": _docling,
     "tesseract": _tesseract,
     "pymupdf": _pymupdf,
 }
@@ -92,48 +161,73 @@ _RUN = {
 def _pick_engine(p: Path) -> str:
     ext = p.suffix.lower()
     if ext in IMG_EXT:
-        return "tesseract"
+        return "vision" if _has_vision() else "tesseract"
     if ext == ".pdf":
-        return "pymupdf" if _pdf_has_text(p) else "docling"
+        kinds = set(scan.scan_pages(p))
+        if kinds == {True, False}:
+            return f"pymupdf+{_scan_engine()}"
+        return _scan_engine() if True in kinds else "pymupdf"
     return "markitdown"
+
+
+def _convert(p: Path, engine: str, check: bool = False):
+    if engine not in ENGINES:
+        raise ValueError(f"engine không hợp lệ: {engine}. Chọn một trong {ENGINES}")
+    with _quiet():
+        if engine == "auto":
+            if p.suffix.lower() == ".pdf":
+                return _pdf_auto(p, check)
+            engine = _pick_engine(p)
+        if engine in ("vision", "docling"):
+            return _scan(p, engine, check=check)
+        return _RUN[engine](p), [], {}
 
 
 @mcp.tool()
 def convert_to_markdown(path: str, engine: str = "auto") -> str:
     """Chuyển file (pdf, docx, pptx, xlsx, html, ảnh...) sang Markdown.
-    engine: auto | markitdown | docling | tesseract | pymupdf.
-    auto: ảnh -> tesseract; PDF có text -> pymupdf (nhanh, đã làm sạch);
-    PDF scan -> docling; còn lại -> markitdown."""
-    if engine not in ENGINES:
-        raise ValueError(f"engine không hợp lệ: {engine}. Chọn một trong {ENGINES}")
-    p = _check(path)
-    if engine == "auto":
-        engine = _pick_engine(p)
-    with _quiet():
-        return _RUN[engine](p)
+    engine: auto | markitdown | vision | docling | tesseract | pymupdf.
+    auto: ảnh và PDF scan -> vision (Apple Vision, đọc được tiếng Việt);
+    PDF có text -> pymupdf (nhanh, đã làm sạch); còn lại -> markitdown.
+    PDF lẫn hai loại được chọn theo từng trang. Trang xoay sai được tự xoay lại."""
+    return _convert(_check(path), engine)[0]
 
 
 @mcp.tool()
 def convert_to_json(path: str) -> str:
     """Chuyển file sang JSON có cấu trúc (heading, đoạn, bảng) bằng Docling."""
-    from docling.document_converter import DocumentConverter
     p = _check(path)
-    with _quiet():
-        doc = DocumentConverter().convert(str(p)).document
+    with _quiet(), tempfile.TemporaryDirectory() as tmp:
+        # Trang PDF đã có chữ thì giữ nguyên chữ gốc, chỉ OCR phần ảnh
+        full = p.suffix.lower() in IMG_EXT
+        if p.suffix.lower() == ".pdf":
+            full = all(scan.scan_pages(p))
+        src = scan.upright(p, Path(tmp))[0] if full else p
+        opts = _ocr_options(_scan_engine(), full_page=full)
+        doc = _converter(opts).convert(str(src)).document
         return json.dumps(doc.export_to_dict(), ensure_ascii=False)
 
 
 @mcp.tool()
 def save_markdown(path: str, output_dir: str = "", engine: str = "auto") -> str:
     """Chuyển file sang Markdown và lưu thành file .md cạnh file gốc
-    (hoặc vào output_dir). Trả về đường dẫn file .md. Nên dùng cho tài liệu dài."""
+    (hoặc vào output_dir). Trả về đường dẫn file .md. Nên dùng cho tài liệu dài.
+    Với bản scan, nếu có số liệu mâu thuẫn, số chưa được xác nhận hoặc hai engine OCR
+    đọc lệch nhau thì ghi thêm <tên>.kiem-tra.md
+    và báo ở dòng thứ hai của kết quả."""
     p = _check(path)
-    md = convert_to_markdown(str(p), engine)
+    md, issues, rate = _convert(p, engine, check=True)
     folder = Path(output_dir).expanduser() if output_dir else p.parent
     folder.mkdir(parents=True, exist_ok=True)
     out = folder / f"{p.stem}.md"
     out.write_text(md, encoding="utf-8")
-    return str(out)
+    note = folder / f"{p.stem}.kiem-tra.md"
+    text = scan.report(p.name, issues, rate)
+    if not text:
+        note.unlink(missing_ok=True)                # xóa cảnh báo cũ đã hết đúng
+        return str(out)
+    note.write_text(text, encoding="utf-8")
+    return f"{out}\nCần kiểm tra {len(issues)} chỗ: {note}"
 
 
 @mcp.tool()

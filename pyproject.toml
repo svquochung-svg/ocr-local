@@ -30,6 +30,10 @@ override-dependencies = [
     "scikit-image; sys_platform == 'never'",
 ]
 
+[tool.uv.extra-build-variables]
+# setup.py của VietOCR đọc README tiếng Việt mà không ghi bảng mã: hỏng trên Windows
+vietocr = { PYTHONUTF8 = "1" }
+
 [tool.uv.sources]
 # Bản trên GitHub: bản trên PyPI ghim pillow 10.2, không cài được với Python 3.13
 vietocr = { url = "https://github.com/pbcquoc/vietocr/archive/ebd1a86d1d26ca65306e97b72779563e76e00dd8.zip" }

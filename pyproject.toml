@@ -1,0 +1,21 @@
+[project]
+name = "ocr-mcp"
+version = "0.1.0"
+description = "Chuyển PDF, Word, Excel, PowerPoint, HTML và ảnh sang Markdown ngay trên máy, dùng làm MCP server cho Claude"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "docling>=2.157.0",
+    "markitdown[all]>=0.1.10",
+    "mcp[cli]<2",
+    "pillow>=13.0.0",
+    "pymupdf4llm>=2.2",
+    "pytesseract>=0.3.13",
+]
+
+[project.scripts]
+ocr-mcp = "ocr_mcp:main"
+
+[build-system]
+requires = ["uv_build>=0.13.13,<0.14.0"]
+build-backend = "uv_build"
